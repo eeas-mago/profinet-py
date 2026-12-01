@@ -10,6 +10,7 @@ from profinet.gsdml import (
     _parse_gsdml_root,
     _parse_io_data_size,
     _parse_slot_spec,
+    _parse_submodule,
 )
 from profinet.rpc import IOSlot
 
@@ -81,6 +82,66 @@ MINIMAL_GSDML = """\
 def _device_from_xml(xml_str: str) -> GSDMLDevice:
     """Helper: parse inline XML string into GSDMLDevice."""
     return _parse_gsdml_root(ET.fromstring(xml_str))
+
+
+# ---------------------------------------------------------------------------
+# TestGSDMLRecords
+# ---------------------------------------------------------------------------
+class TestGSDMLRecords:
+    """Test parsing of RecordDataList and accessibility attributes."""
+
+    def test_record_parsing(self):
+        xml = """\
+<VirtualSubmoduleItem ID="S1" SubmoduleIdentNumber="1">
+  <RecordDataList>
+    <ParameterRecordDataItem Index="0x01" Length="4">
+      <Ref Changeable="true" Visible="true"/>
+      <Const Data="01, 02, 03, 04"/>
+    </ParameterRecordDataItem>
+    <ParameterRecordDataItem Index="0x02" Length="2">
+      <Ref Changeable="false" Visible="false"/>
+      <Const Data="AA, BB"/>
+    </ParameterRecordDataItem>
+    <ParameterRecordDataItem Index="0x03" Length="1">
+      <Ref Changeable="true"/>
+    </ParameterRecordDataItem>
+  </RecordDataList>
+</VirtualSubmoduleItem>"""
+        sub = _parse_submodule(ET.fromstring(xml))
+        assert len(sub.records) == 3
+        
+        r1 = sub.records[0]
+        assert r1.index == 0x01
+        assert r1.length == 4
+        assert r1.data == b"\x01\x02\x03\x04"
+        assert r1.changeable is True
+        assert r1.visible is True
+
+        r2 = sub.records[1]
+        assert r2.index == 0x02
+        assert r2.length == 2
+        assert r2.data == b"\xAA\xBB"
+        assert r2.changeable is False
+        assert r2.visible is False
+
+        r3 = sub.records[2]
+        assert r3.index == 0x03
+        assert r3.length == 1
+        assert r3.data == b""
+        assert r3.changeable is True
+        assert r3.visible is True # default
+
+    def test_invalid_const_data_ignored(self):
+        xml = """\
+<VirtualSubmoduleItem ID="S1" SubmoduleIdentNumber="1">
+  <RecordDataList>
+    <ParameterRecordDataItem Index="1" Length="1">
+      <Const Data="NOT_HEX"/>
+    </ParameterRecordDataItem>
+  </RecordDataList>
+</VirtualSubmoduleItem>"""
+        sub = _parse_submodule(ET.fromstring(xml))
+        assert sub.records[0].data == b""
 
 
 # ---------------------------------------------------------------------------

@@ -110,6 +110,15 @@ def _parse_slot_spec(spec: Optional[str]) -> List[int]:
 
 
 @dataclass
+class GSDMLRecord:
+    """A GSDML record definition."""
+    index: int
+    length: int
+    data: bytes
+    changeable: bool = False
+    visible: bool = True
+
+@dataclass
 class GSDMLSubmodule:
     """A GSDML virtual submodule definition."""
 
@@ -118,6 +127,7 @@ class GSDMLSubmodule:
     input_length: int = 0
     output_length: int = 0
     api: int = 0
+    records: List[GSDMLRecord] = field(default_factory=list)
 
 
 @dataclass
@@ -393,12 +403,50 @@ def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule
     way is the wrapper.
     """
     api = _parse_int(elem.get("API")) if elem.get("API") is not None else inherited_api
+    
+    # Parse IO data
+    input_len = _parse_io_data_size(elem, "Input")
+    output_len = _parse_io_data_size(elem, "Output")
+
+    # Parse RecordDataList
+    records = []
+    rdl = _find(elem, "RecordDataList")
+    if rdl is not None:
+        for rdi in _findall(rdl, "ParameterRecordDataItem"):
+            idx = _parse_int(rdi.get("Index"))
+            length = _parse_int(rdi.get("Length"))
+            
+            # Extract accessibility from <Ref> tags
+            changeable = False
+            visible = True
+            ref_elem = _find(rdi, "Ref")
+            if ref_elem is not None:
+                changeable = ref_elem.get("Changeable") == "true"
+                visible = ref_elem.get("Visible", "true") == "true"
+
+            const_elem = _find(rdi, "Const")
+            data = b""
+            if const_elem is not None:
+                data_str = const_elem.get("Data", "")
+                try:
+                    data = bytes([int(x.strip(), 16) for x in data_str.split(",") if x.strip()])
+                except ValueError:
+                    data = b""
+            records.append(GSDMLRecord(
+                index=idx, 
+                length=length, 
+                data=data, 
+                changeable=changeable, 
+                visible=visible
+            ))
+
     return GSDMLSubmodule(
         id=elem.get("ID", ""),
         submodule_ident=_parse_int(elem.get("SubmoduleIdentNumber")),
-        input_length=_parse_io_data_size(elem, "Input"),
-        output_length=_parse_io_data_size(elem, "Output"),
+        input_length=input_len,
+        output_length=output_len,
         api=api,
+        records=records,
     )
 
 
