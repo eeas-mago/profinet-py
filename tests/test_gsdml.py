@@ -403,6 +403,126 @@ class TestBuildIOSlots:
         assert slot_nums == [0, 0, 0, 1, 2]
 
 
+# A DAP may declare its virtual submodules at non-consecutive subslots, e.g.
+# the second entry of the VirtualSubmoduleList sits at subslot 4.  The subslot
+# MUST come from FixedInSubslots: declaring a subslot the device does not plug
+# makes the head module comparison fail, and stacks then lock the whole AR
+# "superordinated", so every acyclic write is answered with access denied.
+GSDML_FIXED_SUBSLOTS = """<?xml version="1.0" encoding="utf-8"?>
+<ISO15745Profile xmlns="http://www.siemens.com/profinet/2010/GSDML">
+  <ISO15745ProfileBody>
+    <DeviceIdentity VendorID="1" DeviceID="2"/>
+    <DeviceAccessPointList>
+      <DeviceAccessPointItem ID="DAP_1" ModuleIdentNumber="0x00000017">
+        <VirtualSubmoduleList>
+          <VirtualSubmoduleItem ID="DAP_HEAD" SubmoduleIdentNumber="0x00008000" FixedInSubslots="1">
+            <IOData/>
+          </VirtualSubmoduleItem>
+          <VirtualSubmoduleItem ID="DAP_FILE" SubmoduleIdentNumber="0x0000AB00" FixedInSubslots="4">
+            <IOData/>
+          </VirtualSubmoduleItem>
+        </VirtualSubmoduleList>
+        <SystemDefinedSubmoduleList>
+          <InterfaceSubmoduleItem ID="IF" SubslotNumber="32768" SubmoduleIdentNumber="0x00000001"/>
+        </SystemDefinedSubmoduleList>
+        <UseableModules/>
+      </DeviceAccessPointItem>
+    </DeviceAccessPointList>
+    <ModuleList/>
+  </ISO15745ProfileBody>
+</ISO15745Profile>
+"""
+
+
+class TestFixedInSubslots:
+    """VirtualSubmoduleItem/@FixedInSubslots drives the subslot number."""
+
+    def test_parsed_into_submodule(self):
+        dev = _device_from_xml(GSDML_FIXED_SUBSLOTS)
+        dap = dev.get_dap()
+        assert [s.fixed_subslots for s in dap.submodules] == [[1], [4]]
+
+    def test_dap_subslot_follows_fixed_in_subslots(self):
+        dev = _device_from_xml(GSDML_FIXED_SUBSLOTS)
+        slots = dev.build_io_slots()
+        by_subslot = {s.subslot: s for s in slots if s.slot == 0}
+        assert by_subslot[1].submodule_ident == 0x00008000
+        assert by_subslot[4].submodule_ident == 0x0000AB00
+        assert 2 not in by_subslot
+
+    def test_module_subslot_follows_fixed_in_subslots(self):
+        xml = GSDML_FIXED_SUBSLOTS.replace(
+            "    <ModuleList/>",
+            """    <ModuleList>
+        <ModuleItem ID="M1" ModuleIdentNumber="0x00000007">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="S1" SubmoduleIdentNumber="0x00008000" FixedInSubslots="1">
+              <IOData><Input Consistency="Consistent"><DataItem Length="1"/></Input></IOData>
+            </VirtualSubmoduleItem>
+            <VirtualSubmoduleItem ID="S2" SubmoduleIdentNumber="0x0000CD00" FixedInSubslots="3">
+              <IOData><Input Consistency="Consistent"><DataItem Length="2"/></Input></IOData>
+            </VirtualSubmoduleItem>
+          </VirtualSubmoduleList>
+        </ModuleItem>
+      </ModuleList>""",
+        ).replace(
+            "        <UseableModules/>",
+            '        <UseableModules><ModuleItemRef ModuleItemTarget="M1" FixedInSlots="1"/></UseableModules>',
+        )
+        slots = _device_from_xml(xml).build_io_slots()
+        in_slot1 = {s.subslot: s for s in slots if s.slot == 1}
+        assert in_slot1[1].submodule_ident == 0x00008000
+        assert in_slot1[3].submodule_ident == 0x0000CD00
+        assert 2 not in in_slot1
+
+    def test_fallback_to_list_order_without_attribute(self):
+        dev = _device_from_xml(MINIMAL_GSDML)
+        dap = dev.get_dap()
+        assert dap.submodules[0].fixed_subslots == []
+        assert [s.subslot for s in dev.build_io_slots() if s.slot == 0][:1] == [1]
+
+    def test_module_slot_1_input(self):
+        dev = _device_from_xml(MINIMAL_GSDML)
+        slots = dev.build_io_slots()
+        mod_in = [s for s in slots if s.slot == 1][0]
+        assert mod_in.subslot == 1
+        assert mod_in.input_length == 4
+        assert mod_in.output_length == 0
+        assert mod_in.module_ident == 0x00000010
+
+    def test_module_slot_2_output(self):
+        dev = _device_from_xml(MINIMAL_GSDML)
+        slots = dev.build_io_slots()
+        mod_out = [s for s in slots if s.slot == 2][0]
+        assert mod_out.subslot == 1
+        assert mod_out.input_length == 0
+        assert mod_out.output_length == 2
+        assert mod_out.module_ident == 0x00000020
+
+    def test_explicit_slot_assignment(self):
+        dev = _device_from_xml(MINIMAL_GSDML)
+        slots = dev.build_io_slots(slot_assignment={3: "MOD_OUTPUT", 5: "MOD_INPUT"})
+        mod_slots = [s for s in slots if s.slot > 0]
+        assert len(mod_slots) == 2
+        assert mod_slots[0].slot == 3
+        assert mod_slots[0].output_length == 2
+        assert mod_slots[1].slot == 5
+        assert mod_slots[1].input_length == 4
+
+    def test_explicit_assignment_unknown_module_skipped(self):
+        dev = _device_from_xml(MINIMAL_GSDML)
+        slots = dev.build_io_slots(slot_assignment={1: "NONEXISTENT"})
+        # Only DAP slots, no module slots
+        assert all(s.slot == 0 for s in slots)
+
+    def test_slot_order(self):
+        dev = _device_from_xml(MINIMAL_GSDML)
+        slots = dev.build_io_slots()
+        slot_nums = [s.slot for s in slots]
+        # DAP (0,0,0) then modules (1, 2)
+        assert slot_nums == [0, 0, 0, 1, 2]
+
+
 # ---------------------------------------------------------------------------
 # TestBuildIOSlotsFromDevice
 # ---------------------------------------------------------------------------

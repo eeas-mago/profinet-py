@@ -127,6 +127,7 @@ class GSDMLSubmodule:
     input_length: int = 0
     output_length: int = 0
     api: int = 0
+    fixed_subslots: List[int] = field(default_factory=list)
     records: List[GSDMLRecord] = field(default_factory=list)
 
 
@@ -210,10 +211,11 @@ class GSDMLDevice:
 
         # DAP virtual submodules at slot 0
         for i, sub in enumerate(dap.submodules):
+            subslot = sub.fixed_subslots[0] if sub.fixed_subslots else i + 1
             slots.append(
                 IOSlot(
                     slot=0,
-                    subslot=i + 1,
+                    subslot=subslot,
                     input_length=sub.input_length,
                     output_length=sub.output_length,
                     module_ident=dap.module_ident,
@@ -253,10 +255,11 @@ class GSDMLDevice:
             if mod.submodules:
                 # Module has inline VirtualSubmoduleList
                 for i, sub in enumerate(mod.submodules):
+                    subslot = sub.fixed_subslots[0] if sub.fixed_subslots else i + 1
                     slots.append(
                         IOSlot(
                             slot=slot_num,
-                            subslot=i + 1,
+                            subslot=subslot,
                             input_length=sub.input_length,
                             output_length=sub.output_length,
                             module_ident=mod.module_ident,
@@ -404,6 +407,9 @@ def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule
     """
     api = _parse_int(elem.get("API")) if elem.get("API") is not None else inherited_api
     
+    # Parse FixedInSubslots
+    fixed_subslots = _parse_slot_spec(elem.get("FixedInSubslots"))
+
     # Parse IO data
     input_len = _parse_io_data_size(elem, "Input")
     output_len = _parse_io_data_size(elem, "Output")
@@ -446,6 +452,7 @@ def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule
         input_length=input_len,
         output_length=output_len,
         api=api,
+        fixed_subslots=fixed_subslots,
         records=records,
     )
 
