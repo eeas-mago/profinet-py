@@ -7,12 +7,15 @@ module/submodule IDs and IO data sizes.
 
 from __future__ import annotations
 
+import logging
 import xml.etree.ElementTree as ET  # nosec B405 — GSDML files are local trusted vendor data
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from .rpc import IOSlot
+
+logger = logging.getLogger(__name__)
 
 # GSDML data type -> byte size. None means Length attribute is required.
 GSDML_TYPE_SIZES: Dict[str, Optional[int]] = {
@@ -110,13 +113,41 @@ def _parse_slot_spec(spec: Optional[str]) -> List[int]:
 
 
 @dataclass
+class GSDMLRef:
+    """A Ref entry naming one data field of a record."""
+
+    text_id: str = ""
+    data_type: str = ""
+    value_items: Tuple[int, ...] = ()
+    default_value: int = 0
+    changeable: bool = False
+    visible: bool = True
+    bit_offset: int = 0
+    byte_offset: int = 0
+
+
+@dataclass
 class GSDMLRecord:
-    """A GSDML record definition."""
+    """A GSDML record definition.
+
+    The scalar fields (changeable, visible, text_id, data_type,
+    value_items, default_value) mirror the effective ref of the record:
+    the first changeable ref, or the first ref if none is changeable.
+    ``refs`` carries every ref the record declares.
+    """
+
     index: int
     length: int
     data: bytes
     changeable: bool = False
     visible: bool = True
+    name: str = ""
+    text_id: str = ""
+    data_type: str = ""
+    value_items: Tuple[int, ...] = ()
+    default_value: int = 0
+    refs: List[GSDMLRef] = field(default_factory=list)
+
 
 @dataclass
 class GSDMLSubmodule:
@@ -186,6 +217,40 @@ class GSDMLDevice:
             if dap.id == dap_id:
                 return dap
         raise ValueError(f"DAP '{dap_id}' not found")
+
+    def find_submodule(
+        self,
+        module_ident: Optional[int],
+        submodule_ident: int,
+    ) -> Optional[GSDMLSubmodule]:
+        """Find a submodule by module and submodule identifiers.
+
+        With a module identifier, DAP submodules and module submodules
+        are matched by their module first; the top-level submodule
+        catalog is searched afterwards, regardless of the module
+        identifier (a catalog entry serves every module that uses it).
+        """
+        if module_ident is not None:
+            for dap in self.daps:
+                if dap.module_ident == module_ident:
+                    for sub in dap.submodules:
+                        if sub.submodule_ident == submodule_ident:
+                            return sub
+            for mod in self.modules.values():
+                if mod.module_ident == module_ident:
+                    for sub in mod.submodules:
+                        if sub.submodule_ident == submodule_ident:
+                            return sub
+            logger.warning(
+                "Submodule ident 0x%04X not defined in module 0x%04X, "
+                "falling back to the submodule catalog",
+                submodule_ident,
+                module_ident,
+            )
+        for sub in self.submodule_catalog.values():
+            if sub.submodule_ident == submodule_ident:
+                return sub
+        return None
 
     def build_io_slots(
         self,
@@ -396,7 +461,11 @@ class GSDMLDevice:
         return slots
 
 
-def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule:
+def _parse_submodule(
+    elem: ET.Element,
+    inherited_api: int = 0,
+    value_lists: Optional[Dict[str, Tuple[int, ...]]] = None,
+) -> GSDMLSubmodule:
     """Parse a VirtualSubmoduleItem element.
 
     The API number comes from the enclosing ApplicationProcessAPI element
@@ -406,7 +475,7 @@ def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule
     way is the wrapper.
     """
     api = _parse_int(elem.get("API")) if elem.get("API") is not None else inherited_api
-    
+
     # Parse FixedInSubslots
     fixed_subslots = _parse_slot_spec(elem.get("FixedInSubslots"))
 
@@ -415,36 +484,12 @@ def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule
     output_len = _parse_io_data_size(elem, "Output")
 
     # Parse RecordDataList
+    value_lists = value_lists or {}
     records = []
     rdl = _find(elem, "RecordDataList")
     if rdl is not None:
         for rdi in _findall(rdl, "ParameterRecordDataItem"):
-            idx = _parse_int(rdi.get("Index"))
-            length = _parse_int(rdi.get("Length"))
-            
-            # Extract accessibility from <Ref> tags
-            changeable = False
-            visible = True
-            ref_elem = _find(rdi, "Ref")
-            if ref_elem is not None:
-                changeable = ref_elem.get("Changeable") == "true"
-                visible = ref_elem.get("Visible", "true") == "true"
-
-            const_elem = _find(rdi, "Const")
-            data = b""
-            if const_elem is not None:
-                data_str = const_elem.get("Data", "")
-                try:
-                    data = bytes([int(x.strip(), 16) for x in data_str.split(",") if x.strip()])
-                except ValueError:
-                    data = b""
-            records.append(GSDMLRecord(
-                index=idx, 
-                length=length, 
-                data=data, 
-                changeable=changeable, 
-                visible=visible
-            ))
+            records.append(_parse_record(rdi, value_lists))
 
     return GSDMLSubmodule(
         id=elem.get("ID", ""),
@@ -457,12 +502,74 @@ def _parse_submodule(elem: ET.Element, inherited_api: int = 0) -> GSDMLSubmodule
     )
 
 
-def _parse_virtual_submodules(parent: ET.Element, inherited_api: int = 0) -> List[GSDMLSubmodule]:
+def _parse_ref(elem: ET.Element, value_lists: Dict[str, Tuple[int, ...]]) -> GSDMLRef:
+    """Parse one Ref element of a record data item."""
+    target = elem.get("ValueItemTarget", "")
+    return GSDMLRef(
+        text_id=elem.get("TextId", ""),
+        data_type=elem.get("DataType", ""),
+        value_items=value_lists.get(target, ()),
+        default_value=_parse_int(elem.get("DefaultValue")),
+        changeable=elem.get("Changeable") == "true",
+        visible=elem.get("Visible", "true") == "true",
+        bit_offset=_parse_int(elem.get("BitOffset")),
+        byte_offset=_parse_int(elem.get("ByteOffset")),
+    )
+
+
+def _parse_record(rdi: ET.Element, value_lists: Dict[str, Tuple[int, ...]]) -> GSDMLRecord:
+    """Parse one ParameterRecordDataItem element."""
+    refs = [_parse_ref(ref, value_lists) for ref in _findall(rdi, "Ref")]
+    effective = next((ref for ref in refs if ref.changeable), refs[0] if refs else None)
+
+    const_elem = _find(rdi, "Const")
+    data = b""
+    if const_elem is not None:
+        data_str = const_elem.get("Data", "")
+        try:
+            data = bytes([int(x.strip(), 16) for x in data_str.split(",") if x.strip()])
+        except ValueError:
+            data = b""
+
+    name_elem = _find(rdi, "Name")
+    return GSDMLRecord(
+        index=_parse_int(rdi.get("Index")),
+        length=_parse_int(rdi.get("Length")),
+        data=data,
+        changeable=effective.changeable if effective else False,
+        visible=effective.visible if effective else True,
+        name=name_elem.get("TextId", "") if name_elem is not None else "",
+        text_id=effective.text_id if effective else "",
+        data_type=effective.data_type if effective else "",
+        value_items=effective.value_items if effective else (),
+        default_value=effective.default_value if effective else 0,
+        refs=refs,
+    )
+
+
+def _parse_value_lists(root: ET.Element) -> Dict[str, Tuple[int, ...]]:
+    """Map every GSDML ValueItem identifier to its assigned content values."""
+    lists: Dict[str, Tuple[int, ...]] = {}
+    for value_item in _findall_deep(root, "ValueItem"):
+        contents = [_parse_int(assign.get("Content")) for assign in _findall(value_item, "Assign")]
+        if contents:
+            lists[value_item.get("ID", "")] = tuple(contents)
+    return lists
+
+
+def _parse_virtual_submodules(
+    parent: ET.Element,
+    inherited_api: int = 0,
+    value_lists: Optional[Dict[str, Tuple[int, ...]]] = None,
+) -> List[GSDMLSubmodule]:
     """Parse VirtualSubmoduleList from a parent element."""
     vsl = _find(parent, "VirtualSubmoduleList")
     if vsl is None:
         return []
-    return [_parse_submodule(vs, inherited_api) for vs in _findall(vsl, "VirtualSubmoduleItem")]
+    return [
+        _parse_submodule(vs, inherited_api, value_lists)
+        for vs in _findall(vsl, "VirtualSubmoduleItem")
+    ]
 
 
 def _parse_system_submodules(dap_elem: ET.Element) -> List[GSDMLSystemSubmodule]:
@@ -537,6 +644,7 @@ def _parse_useable_submodules(
 def _parse_gsdml_root(root: ET.Element) -> GSDMLDevice:
     """Parse a GSDML XML root element into a GSDMLDevice."""
     device = GSDMLDevice()
+    value_lists = _parse_value_lists(root)
 
     # DeviceIdentity
     dev_ident = _find_deep(root, "DeviceIdentity")
@@ -552,7 +660,7 @@ def _parse_gsdml_root(root: ET.Element) -> GSDMLDevice:
     for api_elem in api_elems:
         api_nr = _parse_int(api_elem.get("API"))
         for sub_elem in _findall_deep(api_elem, "SubmoduleItem"):
-            sub = _parse_submodule(sub_elem, api_nr)
+            sub = _parse_submodule(sub_elem, api_nr, value_lists)
             device.submodule_catalog[sub.id] = sub
 
     # DeviceAccessPointList
@@ -563,7 +671,7 @@ def _parse_gsdml_root(root: ET.Element) -> GSDMLDevice:
         dap = GSDMLDAP(
             id=dap_elem.get("ID", ""),
             module_ident=_parse_int(dap_elem.get("ModuleIdentNumber")),
-            submodules=_parse_virtual_submodules(dap_elem, dap_api),
+            submodules=_parse_virtual_submodules(dap_elem, dap_api, value_lists),
             system_submodules=_parse_system_submodules(dap_elem),
             useable_modules=useable,
             fixed_slots=fixed,
@@ -578,7 +686,7 @@ def _parse_gsdml_root(root: ET.Element) -> GSDMLDevice:
         mod = GSDMLModule(
             id=mod_elem.get("ID", ""),
             module_ident=_parse_int(mod_elem.get("ModuleIdentNumber")),
-            submodules=_parse_virtual_submodules(mod_elem, mod_api),
+            submodules=_parse_virtual_submodules(mod_elem, mod_api, value_lists),
             useable_submodules=useable_subs,
             fixed_subslots=fixed_subs,
             allowed_subslots=allowed_subs,
@@ -639,3 +747,50 @@ def parse_gsdml(
     return device.build_io_slots(
         slot_assignment=slot_assignment, submodule_assignment=submodule_assignment
     )
+
+
+def records_for_slots(
+    device: GSDMLDevice,
+    slots: List[IOSlot],
+    *,
+    changeable: Optional[bool] = None,
+    visible: Optional[bool] = None,
+    indices: Optional[Union[int, List[int]]] = None,
+):
+    """Yield the GSDML record data behind each IO slot.
+
+    Every slot is matched to the submodule that occupies it and the
+    submodule's records are yielded, optionally filtered by record
+    accessibility, visibility, or index.
+
+    Args:
+        device: Parsed GSDML device description.
+        slots: IO slots, e.g. from build_io_slots().
+        changeable: If set, only records with this accessibility are yielded.
+        visible: If set, only records with this visibility are yielded.
+        indices: Record index or list of record indices to keep.
+
+    Yields:
+        (api, slot, subslot, record) tuples in slot order.
+    """
+    if isinstance(indices, int):
+        indices = {indices}
+    for slot in slots:
+        sub = device.find_submodule(slot.module_ident, slot.submodule_ident)
+        if sub is None:
+            logger.info(
+                "Slot %d/subslot 0x%04X (ident 0x%04X): no GSDML record data "
+                "(system submodule?), skipped",
+                slot.slot,
+                slot.subslot,
+                slot.submodule_ident,
+            )
+            continue
+        for record in sub.records:
+            if changeable is not None and record.changeable != changeable:
+                continue
+            if visible is not None and record.visible != visible:
+                continue
+            if indices is not None and record.index not in indices:
+                continue
+            yield slot.api, slot.slot, slot.subslot, record

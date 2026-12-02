@@ -193,9 +193,12 @@ from .gsdml import (
     GSDMLDAP,
     GSDMLDevice,
     GSDMLModule,
+    GSDMLRecord,
+    GSDMLRef,
     GSDMLSubmodule,
     load_gsdml,
     parse_gsdml,
+    records_for_slots,
 )
 from .protocol import (
     EthernetHeader,
@@ -477,8 +480,11 @@ __all__ = [
     "GSDMLModule",
     "GSDMLSubmodule",
     "GSDMLDAP",
+    "GSDMLRecord",
+    "GSDMLRef",
     "load_gsdml",
     "parse_gsdml",
+    "records_for_slots",
     # Device module (high-level API)
     "ProfinetDevice",
     "DeviceInfo",

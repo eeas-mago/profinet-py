@@ -11,6 +11,7 @@ from profinet.gsdml import (
     _parse_io_data_size,
     _parse_slot_spec,
     _parse_submodule,
+    records_for_slots,
 )
 from profinet.rpc import IOSlot
 
@@ -109,7 +110,7 @@ class TestGSDMLRecords:
 </VirtualSubmoduleItem>"""
         sub = _parse_submodule(ET.fromstring(xml))
         assert len(sub.records) == 3
-        
+
         r1 = sub.records[0]
         assert r1.index == 0x01
         assert r1.length == 4
@@ -142,6 +143,191 @@ class TestGSDMLRecords:
 </VirtualSubmoduleItem>"""
         sub = _parse_submodule(ET.fromstring(xml))
         assert sub.records[0].data == b""
+
+    def test_record_ref_metadata(self):
+        xml = """\
+<VirtualSubmoduleItem ID="S1" SubmoduleIdentNumber="1">
+  <RecordDataList>
+    <ParameterRecordDataItem Index="0x10" Length="4">
+      <Name TextId="REC_1"/>
+      <Ref TextId="EXAMPLE.parameter.label" DataType="Unsigned32"
+           DefaultValue="0x3E8" ValueItemTarget="VI_TIMES"
+           BitOffset="0" ByteOffset="0"
+           Changeable="true" Visible="true"/>
+    </ParameterRecordDataItem>
+    <ParameterRecordDataItem Index="0x20" Length="2">
+      <Ref TextId="a.label" Changeable="false"/>
+      <Ref TextId="b.label" Changeable="true" DataType="Unsigned8"
+           DefaultValue="7"/>
+    </ParameterRecordDataItem>
+  </RecordDataList>
+</VirtualSubmoduleItem>"""
+        sub = _parse_submodule(ET.fromstring(xml), 0, {"VI_TIMES": (1, 2, 5)})
+
+        r1 = sub.records[0]
+        assert r1.name == "REC_1"
+        assert r1.text_id == "EXAMPLE.parameter.label"
+        assert r1.data_type == "Unsigned32"
+        assert r1.value_items == (1, 2, 5)
+        assert r1.default_value == 0x3E8
+        assert len(r1.refs) == 1
+        assert r1.refs[0].bit_offset == 0
+        assert r1.refs[0].byte_offset == 0
+
+        # With several refs the effective one is the first changeable ref
+        r2 = sub.records[1]
+        assert len(r2.refs) == 2
+        assert r2.changeable is True
+        assert r2.text_id == "b.label"
+        assert r2.data_type == "Unsigned8"
+        assert r2.default_value == 7
+
+    def test_value_list_resolution(self):
+        xml = """\
+<ISO15745Profile>
+  <ProfileBody>
+    <ValueList ID="VL_TIMES">
+      <ValueItem ID="VI_TIMES">
+        <Assign Content="0x01"/>
+        <Assign Content="0x64"/>
+      </ValueItem>
+    </ValueList>
+    <ApplicationProcess>
+      <ModuleList>
+        <ModuleItem ID="MOD" ModuleIdentNumber="0x10">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="SUB" SubmoduleIdentNumber="0x1">
+              <RecordDataList>
+                <ParameterRecordDataItem Index="1" Length="1">
+                  <Ref TextId="f.label" ValueItemTarget="VI_TIMES"
+                       Changeable="true"/>
+                </ParameterRecordDataItem>
+              </RecordDataList>
+            </VirtualSubmoduleItem>
+          </VirtualSubmoduleList>
+        </ModuleItem>
+      </ModuleList>
+    </ApplicationProcess>
+  </ProfileBody>
+</ISO15745Profile>"""
+        device = _device_from_xml(xml)
+        record = device.modules["MOD"].submodules[0].records[0]
+        assert record.value_items == (1, 0x64)
+
+    def test_find_submodule(self):
+        xml = """\
+<ISO15745Profile>
+  <ProfileBody>
+    <ApplicationProcess>
+      <DeviceAccessPointList>
+        <DeviceAccessPointItem ID="DAP_1" ModuleIdentNumber="0x1">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="DAP_SUB" SubmoduleIdentNumber="0x100"/>
+          </VirtualSubmoduleList>
+          <UseableModules>
+            <ModuleItemRef ModuleItemTarget="MOD_A" FixedInSlots="1"/>
+            <ModuleItemRef ModuleItemTarget="MOD_B" FixedInSlots="2"/>
+          </UseableModules>
+        </DeviceAccessPointItem>
+      </DeviceAccessPointList>
+      <SubmoduleList>
+        <SubmoduleItem ID="CAT_SUB" SubmoduleIdentNumber="0x500"/>
+      </SubmoduleList>
+      <ModuleList>
+        <ModuleItem ID="MOD_A" ModuleIdentNumber="0x20">
+          <UseableSubmodules>
+            <SubmoduleItemRef SubmoduleItemTarget="CAT_SUB"
+                              FixedInSubslots="2"/>
+          </UseableSubmodules>
+        </ModuleItem>
+        <ModuleItem ID="MOD_B" ModuleIdentNumber="0x40">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="B_SUB" SubmoduleIdentNumber="0x300"/>
+          </VirtualSubmoduleList>
+        </ModuleItem>
+      </ModuleList>
+    </ApplicationProcess>
+  </ProfileBody>
+</ISO15745Profile>"""
+        device = _device_from_xml(xml)
+
+        assert device.find_submodule(0x1, 0x100).id == "DAP_SUB"
+        assert device.find_submodule(0x40, 0x300).id == "B_SUB"
+        # A catalog entry serves the module that uses it
+        assert device.find_submodule(0x20, 0x500).id == "CAT_SUB"
+        assert device.find_submodule(None, 0x500).id == "CAT_SUB"
+        assert device.find_submodule(0x99, 0x300) is None
+        assert device.find_submodule(None, 0x77) is None
+
+    def test_records_for_slots(self):
+        xml = """\
+<ISO15745Profile>
+  <ProfileBody>
+    <ApplicationProcess>
+      <DeviceAccessPointList>
+        <DeviceAccessPointItem ID="DAP_1" ModuleIdentNumber="0x1">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="DAP_SUB" SubmoduleIdentNumber="0x100"/>
+          </VirtualSubmoduleList>
+          <UseableModules>
+            <ModuleItemRef ModuleItemTarget="MOD_A" FixedInSlots="1"/>
+            <ModuleItemRef ModuleItemTarget="MOD_B" FixedInSlots="2"/>
+          </UseableModules>
+        </DeviceAccessPointItem>
+      </DeviceAccessPointList>
+      <SubmoduleList>
+        <SubmoduleItem ID="CAT_SUB" SubmoduleIdentNumber="0x500">
+          <RecordDataList>
+            <ParameterRecordDataItem Index="0x30" Length="1">
+              <Ref Changeable="true"/>
+            </ParameterRecordDataItem>
+          </RecordDataList>
+        </SubmoduleItem>
+      </SubmoduleList>
+      <ModuleList>
+        <ModuleItem ID="MOD_A" ModuleIdentNumber="0x20">
+          <UseableSubmodules>
+            <SubmoduleItemRef SubmoduleItemTarget="CAT_SUB"
+                              FixedInSubslots="2"/>
+          </UseableSubmodules>
+        </ModuleItem>
+        <ModuleItem ID="MOD_B" ModuleIdentNumber="0x40">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="B_SUB" SubmoduleIdentNumber="0x300">
+              <RecordDataList>
+                <ParameterRecordDataItem Index="1" Length="1">
+                  <Ref Changeable="false"/>
+                </ParameterRecordDataItem>
+                <ParameterRecordDataItem Index="2" Length="1">
+                  <Ref Changeable="false" Visible="false"/>
+                </ParameterRecordDataItem>
+              </RecordDataList>
+            </VirtualSubmoduleItem>
+          </VirtualSubmoduleList>
+        </ModuleItem>
+      </ModuleList>
+    </ApplicationProcess>
+  </ProfileBody>
+</ISO15745Profile>"""
+        device = _device_from_xml(xml)
+        slots = device.build_io_slots()
+
+        result = list(records_for_slots(device, slots))
+        assert [(api, slot, subslot, rec.index) for api, slot, subslot, rec in result] == [
+            (0, 1, 2, 0x30),
+            (0, 2, 1, 1),
+            (0, 2, 1, 2),
+        ]
+
+        changeable = list(records_for_slots(device, slots, changeable=True))
+        assert [rec.index for _, _, _, rec in changeable] == [0x30]
+
+        invisible = list(records_for_slots(device, slots, visible=False))
+        assert [rec.index for _, _, _, rec in invisible] == [2]
+
+        by_index = list(records_for_slots(device, slots, indices=1))
+        assert [rec.index for _, _, _, rec in by_index] == [1]
+        assert list(records_for_slots(device, slots, indices=9)) == []
 
 
 # ---------------------------------------------------------------------------
