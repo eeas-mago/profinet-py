@@ -551,7 +551,7 @@ def _parse_value_lists(root: ET.Element) -> Dict[str, Tuple[int, ...]]:
     """Map every GSDML ValueItem identifier to its assigned content values."""
     lists: Dict[str, Tuple[int, ...]] = {}
     for value_item in _findall_deep(root, "ValueItem"):
-        contents = [_parse_int(assign.get("Content")) for assign in _findall(value_item, "Assign")]
+        contents = [_parse_int(assign.get("Content")) for assign in _findall_deep(value_item, "Assign")]
         if contents:
             lists[value_item.get("ID", "")] = tuple(contents)
     return lists

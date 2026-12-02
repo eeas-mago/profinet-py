@@ -224,6 +224,40 @@ class TestGSDMLRecords:
         record = device.modules["MOD"].submodules[0].records[0]
         assert record.value_items == (1, 0x64)
 
+    def test_value_list_resolution_nested_assignments(self):
+        xml = """\
+<ISO15745Profile>
+  <ProfileBody>
+    <ValueList ID="VL_TIMES">
+      <ValueItem ID="VI_TIMES">
+        <Assignments>
+          <Assign Content="0x01"/>
+          <Assign Content="0x64"/>
+        </Assignments>
+      </ValueItem>
+    </ValueList>
+    <ApplicationProcess>
+      <ModuleList>
+        <ModuleItem ID="MOD" ModuleIdentNumber="0x10">
+          <VirtualSubmoduleList>
+            <VirtualSubmoduleItem ID="SUB" SubmoduleIdentNumber="0x1">
+              <RecordDataList>
+                <ParameterRecordDataItem Index="1" Length="1">
+                  <Ref TextId="f.label" ValueItemTarget="VI_TIMES"
+                       Changeable="true"/>
+                </ParameterRecordDataItem>
+              </RecordDataList>
+            </VirtualSubmoduleItem>
+          </VirtualSubmoduleList>
+        </ModuleItem>
+      </ModuleList>
+    </ApplicationProcess>
+  </ProfileBody>
+</ISO15745Profile>"""
+        device = _device_from_xml(xml)
+        record = device.modules["MOD"].submodules[0].records[0]
+        assert record.value_items == (1, 0x64)
+
     def test_find_submodule(self):
         xml = """\
 <ISO15745Profile>
