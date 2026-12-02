@@ -106,10 +106,13 @@ class TestGSDMLRecords:
     <ParameterRecordDataItem Index="0x03" Length="1">
       <Ref Changeable="true"/>
     </ParameterRecordDataItem>
+    <ParameterRecordDataItem Index="0x04" Length="1">
+      <Ref/>
+    </ParameterRecordDataItem>
   </RecordDataList>
 </VirtualSubmoduleItem>"""
         sub = _parse_submodule(ET.fromstring(xml))
-        assert len(sub.records) == 3
+        assert len(sub.records) == 4
 
         r1 = sub.records[0]
         assert r1.index == 0x01
@@ -131,6 +134,13 @@ class TestGSDMLRecords:
         assert r3.data == b""
         assert r3.changeable is True
         assert r3.visible is True # default
+
+        r4 = sub.records[3]
+        assert r4.index == 0x04
+        assert r4.length == 1
+        assert r4.data == b""
+        assert r4.changeable is True # schema default
+        assert r4.visible is True # schema default
 
     def test_invalid_const_data_ignored(self):
         xml = """\

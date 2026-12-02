@@ -510,7 +510,7 @@ def _parse_ref(elem: ET.Element, value_lists: Dict[str, Tuple[int, ...]]) -> GSD
         data_type=elem.get("DataType", ""),
         value_items=value_lists.get(target, ()),
         default_value=_parse_int(elem.get("DefaultValue")),
-        changeable=elem.get("Changeable") == "true",
+        changeable=elem.get("Changeable", "true") == "true",
         visible=elem.get("Visible", "true") == "true",
         bit_offset=_parse_int(elem.get("BitOffset")),
         byte_offset=_parse_int(elem.get("ByteOffset")),
