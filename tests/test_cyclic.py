@@ -1,7 +1,7 @@
 """Tests for profinet.cyclic module (Cyclic IO Controller)."""
 
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -18,9 +18,12 @@ from profinet.rt import (
     IOCR_TYPE_INPUT,
     IOCR_TYPE_OUTPUT,
     IOXS_BAD,
+    IOXS_GOOD,
     IOCRConfig,
     IODataObject,
+    RTFrame,
 )
+from profinet.util import skip_vlan_tags
 
 
 def make_input_iocr(**kwargs):
@@ -73,6 +76,47 @@ def make_controller(**kwargs):
     }
     defaults.update(kwargs)
     return CyclicController(**defaults)
+
+
+class StopTxLoop(Exception):
+    """Sentinel used to stop a controlled TX loop run."""
+
+
+class FakeClock:
+    """Deterministic clock for TX loop tests."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def tick(self):
+        self.now += 0.001
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def run_tx_loop(controller, clock, ticks, on_sleep=None):
+    """Run the TX loop for a fixed number of clock reads."""
+    controller._running = True
+    reads = 0
+
+    def perf_counter():
+        nonlocal reads
+        reads += 1
+        if reads > ticks:
+            raise StopTxLoop
+        return clock.tick()
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if on_sleep:
+            on_sleep(seconds)
+
+    with patch("profinet.cyclic.time.perf_counter", perf_counter):
+        with patch("profinet.cyclic.time.sleep", sleep):
+            with pytest.raises(StopTxLoop):
+                controller._tx_loop()
 
 
 # =============================================================================
@@ -209,6 +253,179 @@ class TestCyclicControllerState:
         assert "idle" in repr(ctrl)
         ctrl._state = CyclicState.RUNNING
         assert "running" in repr(ctrl)
+
+
+# =============================================================================
+# CyclicController - TX Pause and IOPS Pass-through
+# =============================================================================
+
+
+class TestTxFaultInjection:
+    """State gates and wire-level behavior for TX pause and IOPS injection."""
+
+    @staticmethod
+    def sent_frame(sock):
+        """Parse the last frame sent to a mock TX socket."""
+        raw = sock.send.call_args.args[0]
+        return RTFrame.from_bytes(raw[skip_vlan_tags(raw) + 2 :])
+
+    def test_tx_sends_frames_until_paused(self):
+        ctrl = make_controller()
+        ctrl._tx_sock = MagicMock()
+        clock = FakeClock()
+
+        run_tx_loop(ctrl, clock, ticks=8)
+        frames_before_pause = ctrl.stats.frames_sent
+        assert frames_before_pause > 0
+
+        ctrl.pause_tx()
+        run_tx_loop(ctrl, clock, ticks=8)
+        assert ctrl.stats.frames_sent == frames_before_pause
+
+    def test_pause_tx_is_allowed_in_idle(self):
+        ctrl = make_controller()
+        ctrl.pause_tx()
+        ctrl._tx_sock = MagicMock()
+
+        run_tx_loop(ctrl, FakeClock(), ticks=8)
+        assert ctrl.stats.frames_sent == 0
+
+    def test_resume_tx_without_pause_is_noop(self):
+        ctrl = make_controller()
+        ctrl._tx_sock = MagicMock()
+        clock = FakeClock()
+
+        run_tx_loop(ctrl, clock, ticks=8)
+        frames_before_resume = ctrl.stats.frames_sent
+        assert frames_before_resume > 0
+        ctrl.resume_tx()
+        run_tx_loop(ctrl, clock, ticks=8)
+        assert ctrl.stats.frames_sent > frames_before_resume
+
+    def test_resume_tx_does_not_report_missed_cycles(self):
+        ctrl = make_controller()
+        ctrl._tx_sock = MagicMock()
+        clock = FakeClock()
+        cycle_s = ctrl.output_iocr.cycle_time_us / 1_000_000
+        paused = False
+        paused_sleeps = 0
+
+        original_tx_cycle = ctrl._tx_cycle
+
+        def tx_cycle():
+            nonlocal paused
+            original_tx_cycle()
+            if not paused:
+                paused = True
+                ctrl.pause_tx()
+
+        ctrl._tx_cycle = tx_cycle
+
+        def on_sleep(seconds):
+            nonlocal paused_sleeps
+            if seconds == pytest.approx(cycle_s):
+                paused_sleeps += 1
+                if paused_sleeps == 2:
+                    ctrl.resume_tx()
+
+        with patch("profinet.cyclic.logger.warning") as warning:
+            run_tx_loop(ctrl, clock, ticks=24, on_sleep=on_sleep)
+
+        assert paused_sleeps >= 2
+        assert ctrl.stats.frames_sent > 1
+        warning.assert_not_called()
+
+    def test_pause_tx_fails_in_fault(self):
+        ctrl = make_controller()
+        ctrl._state = CyclicState.FAULT
+        with pytest.raises(RuntimeError, match="fault"):
+            ctrl.pause_tx()
+
+    def test_pause_tx_fails_in_stopped(self):
+        ctrl = make_controller()
+        ctrl._state = CyclicState.STOPPED
+        with pytest.raises(RuntimeError, match="stopped"):
+            ctrl.pause_tx()
+
+    def test_set_iops_fails_in_fault(self):
+        ctrl = make_controller()
+        ctrl._state = CyclicState.FAULT
+        with pytest.raises(RuntimeError, match="fault"):
+            ctrl.set_iops(1, 1, IOXS_BAD)
+
+    def test_set_iops_fails_in_stopped(self):
+        ctrl = make_controller()
+        ctrl._state = CyclicState.STOPPED
+        with pytest.raises(RuntimeError, match="stopped"):
+            ctrl.set_iops(1, 1, IOXS_BAD)
+
+    def test_stop_clears_pause_for_next_start(self):
+        ctrl = make_controller(max_consecutive_timeouts=0)
+
+        def make_socket(timeout=None, ethertype=None):
+            def recv(_size):
+                time.sleep(0.001)
+                raise TimeoutError
+
+            sock = MagicMock()
+            sock.recv.side_effect = recv
+            return sock
+
+        with patch.object(ctrl, "_create_raw_socket", side_effect=make_socket):
+            ctrl.start()
+            ctrl.pause_tx()
+            ctrl.stop()
+            ctrl.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while ctrl.stats.frames_sent == 0 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                assert ctrl.stats.frames_sent > 0
+            finally:
+                ctrl.stop()
+
+    def test_stop_without_start_clears_pause(self):
+        ctrl = make_controller()
+        ctrl.pause_tx()
+        ctrl.stop()
+        assert ctrl._tx_paused is False
+
+    def test_set_iops_rejects_unknown_submodule(self):
+        ctrl = make_controller()
+        with pytest.raises(ValueError, match="9/9"):
+            ctrl.set_iops(9, 9, IOXS_BAD)
+
+    def test_set_iops_rejects_submodule_without_output_data(self):
+        ctrl = make_controller()
+        ctrl.output_iocr.objects[0].data_length = 0
+        with pytest.raises(ValueError, match="1/1"):
+            ctrl.set_iops(1, 1, IOXS_BAD)
+
+    def test_set_iops_writes_status_byte_on_wire(self):
+        ctrl = make_controller()
+        sock = MagicMock()
+        ctrl._tx_sock = sock
+        ctrl.set_iops(1, 1, IOXS_BAD)
+
+        ctrl._tx_cycle()
+
+        obj = ctrl.output_iocr.objects[0]
+        frame = self.sent_frame(sock)
+        assert frame.payload[obj.iops_offset] == IOXS_BAD
+
+    def test_set_output_data_resets_iops_to_good_on_wire(self):
+        ctrl = make_controller()
+        sock = MagicMock()
+        ctrl._tx_sock = sock
+        ctrl.set_iops(1, 1, IOXS_BAD)
+        ctrl.set_output_data(1, 1, b"\x01\x02\x03\x04")
+
+        ctrl._tx_cycle()
+
+        obj = ctrl.output_iocr.objects[0]
+        frame = self.sent_frame(sock)
+        assert frame.payload[: obj.data_length] == b"\x01\x02\x03\x04"
+        assert frame.payload[obj.iops_offset] == IOXS_GOOD
 
 
 # =============================================================================

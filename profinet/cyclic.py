@@ -272,6 +272,7 @@ class CyclicController:
         self._state_lock = threading.Lock()
 
         self._running = False
+        self._tx_paused = False
         self._tx_thread: Optional[threading.Thread] = None
         self._rx_thread: Optional[threading.Thread] = None
         self._tx_sock: Optional[socket.socket] = None
@@ -386,6 +387,32 @@ class CyclicController:
             raise RuntimeError(f"Cannot set output data in {self._state.value} state")
         self._output_builder.set_data(slot, subslot, data)
         self._output_builder.set_iops(slot, subslot, IOXS_GOOD)
+
+    def set_iops(self, slot: int, subslot: int, status: int) -> None:
+        """Set the IOXS data status of one output submodule for the next cycle.
+
+        The status holds until the next set_output_data() call for the same
+        submodule, which resets it to GOOD.
+
+        Args:
+            slot: Slot number
+            subslot: Subslot number
+            status: IOXS status byte (e.g. IOXS_GOOD, IOXS_BAD)
+
+        Raises:
+            RuntimeError: If controller is in FAULT or STOPPED state
+            ValueError: If slot/subslot is unknown or carries no output data
+        """
+        if self._state in (CyclicState.FAULT, CyclicState.STOPPED):
+            raise RuntimeError(f"Cannot set IOPS in {self._state.value} state")
+        # The builder ignores submodules without an IOPS byte; an explicit
+        # request must not be dropped silently.
+        if not any(
+            obj.slot == slot and obj.subslot == subslot and obj.data_length > 0
+            for obj in self.output_iocr.objects
+        ):
+            raise ValueError(f"No output IOPS for slot/subslot: {slot}/{subslot}")
+        self._output_builder.set_iops(slot, subslot, status)
 
     def get_input_data(self, slot: int, subslot: int, allow_bad: bool = False) -> Optional[bytes]:
         """Get latest input data from device.
@@ -552,6 +579,7 @@ class CyclicController:
         5. Close TX socket and clean up
         """
         if not self._running:
+            self._tx_paused = False
             return
 
         self._transition(CyclicState.STOPPING)
@@ -589,6 +617,9 @@ class CyclicController:
         self._rx_sock = None
         self._tx_thread = None
         self._rx_thread = None
+        # A pause must not leak into the next start(). Cleared only after the
+        # TX thread has exited, so it cannot send a RUN frame on the way out.
+        self._tx_paused = False
 
         self._transition(CyclicState.STOPPED)
         logger.info(
@@ -600,6 +631,29 @@ class CyclicController:
     def is_running(self) -> bool:
         """True if controller is currently running."""
         return self._state == CyclicState.RUNNING
+
+    def pause_tx(self) -> None:
+        """Pause cyclic transmission without stopping the controller.
+
+        The TX thread keeps running and the RX thread is unaffected. The pause
+        lasts until resume_tx() or stop(); stop() still sends its STOP frames.
+
+        Pausing longer than the device's data hold time makes the device abort
+        the AR. resume_tx() alone cannot recover from that.
+
+        Raises:
+            RuntimeError: If controller is in FAULT or STOPPED state
+        """
+        if self._state in (CyclicState.FAULT, CyclicState.STOPPED):
+            raise RuntimeError(f"Cannot pause TX in {self._state.value} state")
+        self._tx_paused = True
+
+    def resume_tx(self) -> None:
+        """Resume cyclic transmission after pause_tx().
+
+        No-op when the transmission was not paused.
+        """
+        self._tx_paused = False
 
     # =========================================================================
     # Socket creation
@@ -657,6 +711,13 @@ class CyclicController:
 
         while self._running:
             now = time.perf_counter()
+
+            if self._tx_paused:
+                # Advance deadlines while paused to avoid a catch-up burst on resume.
+                last_send = now
+                next_send = now + cycle_time_s
+                time.sleep(cycle_time_s)
+                continue
 
             if now >= next_send:
                 self._tx_cycle()
