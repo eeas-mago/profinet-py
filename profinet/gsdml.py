@@ -548,10 +548,19 @@ def _parse_record(rdi: ET.Element, value_lists: Dict[str, Tuple[int, ...]]) -> G
 
 
 def _parse_value_lists(root: ET.Element) -> Dict[str, Tuple[int, ...]]:
-    """Map every GSDML ValueItem identifier to its assigned content values."""
+    """Map every GSDML ValueItem identifier to its assigned integer values.
+
+    Contents that are not integers (e.g. Float32 parameters) are skipped, so
+    one such value does not make the whole file unparseable.
+    """
     lists: Dict[str, Tuple[int, ...]] = {}
     for value_item in _findall_deep(root, "ValueItem"):
-        contents = [_parse_int(assign.get("Content")) for assign in _findall_deep(value_item, "Assign")]
+        contents = []
+        for assign in _findall_deep(value_item, "Assign"):
+            try:
+                contents.append(_parse_int(assign.get("Content")))
+            except ValueError:
+                continue
         if contents:
             lists[value_item.get("ID", "")] = tuple(contents)
     return lists

@@ -11,6 +11,7 @@ from profinet.gsdml import (
     _parse_io_data_size,
     _parse_slot_spec,
     _parse_submodule,
+    _parse_value_lists,
     records_for_slots,
 )
 from profinet.rpc import IOSlot
@@ -257,6 +258,25 @@ class TestGSDMLRecords:
         device = _device_from_xml(xml)
         record = device.modules["MOD"].submodules[0].records[0]
         assert record.value_items == (1, 0x64)
+
+    def test_value_list_skips_non_integer_content(self):
+        xml = """\
+<ISO15745Profile>
+  <ValueItem ID="VI_MIXED">
+    <Assignments>
+      <Assign Content="1"/>
+      <Assign Content="0.5"/>
+      <Assign Content=""/>
+      <Assign Content="0x02"/>
+    </Assignments>
+  </ValueItem>
+  <ValueItem ID="VI_FLOAT">
+    <Assignments>
+      <Assign Content="0.5"/>
+    </Assignments>
+  </ValueItem>
+</ISO15745Profile>"""
+        assert _parse_value_lists(ET.fromstring(xml)) == {"VI_MIXED": (1, 2)}
 
     def test_find_submodule(self):
         xml = """\
